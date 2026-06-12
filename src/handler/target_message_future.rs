@@ -6,7 +6,9 @@ use pin_project_lite::pin_project;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
+use crate::error::CdpError;
 use crate::handler::target::TargetMessage;
 use crate::{ArcHttpRequest, error::Result};
 
@@ -18,6 +20,10 @@ pin_project! {
         rx_request: oneshot::Receiver<T>,
         #[pin]
         target_sender: mpsc::Sender<TargetMessage>,
+        // Limits how long this future waits for a response, otherwise it could
+        // wait forever, e.g. for a navigation event that never happens
+        #[pin]
+        delay: futures_timer::Delay,
 
         message: Option<TargetMessage>,
     }
@@ -28,20 +34,25 @@ impl<T> TargetMessageFuture<T> {
         target_sender: TargetSender,
         message: TargetMessage,
         rx_request: oneshot::Receiver<T>,
+        timeout: Duration,
     ) -> Self {
         Self {
             target_sender,
             rx_request,
+            delay: futures_timer::Delay::new(timeout),
             message: Some(message),
         }
     }
 
-    pub fn wait_for_navigation(target_sender: TargetSender) -> TargetMessageFuture<ArcHttpRequest> {
+    pub fn wait_for_navigation(
+        target_sender: TargetSender,
+        timeout: Duration,
+    ) -> TargetMessageFuture<ArcHttpRequest> {
         let (tx, rx_request) = oneshot_channel();
 
         let message = TargetMessage::WaitForNavigation(tx);
 
-        TargetMessageFuture::new(target_sender, message, rx_request)
+        TargetMessageFuture::new(target_sender, message, rx_request, timeout)
     }
 }
 
@@ -63,6 +74,8 @@ impl<T> Future for TargetMessageFuture<T> {
                 }
                 Poll::Pending => Poll::Pending,
             }
+        } else if this.delay.poll(cx).is_ready() {
+            Poll::Ready(Err(CdpError::Timeout))
         } else {
             this.rx_request.as_mut().poll(cx).map_err(Into::into)
         }

@@ -7,9 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `BrowserConfigBuilder::navigation_lifecycle` to configure which lifecycle
+  event (`load`, `DOMContentLoaded`, `networkIdle`, `networkAlmostIdle`)
+  navigations wait for; defaults to `load` (the previous behavior)
+
 ### Changed
 
 - Derive `Clone` for `Element`, `ScreenshotParams` and `ScreenshotParamsBuilder`
+- `CommandFuture` and `Page::wait_for_navigation` now respect the configured
+  `request_timeout` instead of a hardcoded 30s
+- Timed out commands are now evicted within a second of the deadline instead
+  of up to one whole `request_timeout` interval later
+- `Element::new` and `Element::attributes` no longer describe the node's
+  subtree to depth 100 when only the node itself is needed
+- The `NetworkManager` no longer queues `NetworkEvent::Request` events that
+  were never consumed
+- `Evaluation::from(String)` reuses the owned string instead of reallocating
+
+### Fixed
+
+- `Page::wait_for_navigation` no longer hangs forever when the page never
+  fires its expected lifecycle event; it returns `CdpError::Timeout`
+- `Page::find_xpath` returns `CdpError::NotFound` instead of panicking when
+  nothing matches the selector
+- `EventStream` no longer stalls permanently when it receives an event it
+  cannot downcast
+- `Page.frameStoppedLoading` is now forwarded to the `FrameManager`, so frames
+  that stop loading without a `load` lifecycle event are marked as loaded
+- The handler no longer panics when a `Target.createTarget` response arrives
+  for an unknown target; the error is returned to the caller instead
+- `TargetConfig::default` used a request timeout of 30,000 seconds instead of
+  30,000 milliseconds
+- `Element::screenshot` added the scroll offset to the clip region twice,
+  capturing the wrong area on scrolled pages
+- `chromiumoxide_fetcher` failed to compile when both the `zip0` and `zip8`
+  features were enabled (e.g. with `--all-features`); `zip8` now takes
+  precedence
 
 ## [0.9.1] 2026-02-25
 

@@ -22,7 +22,7 @@ use crate::conn::Connection;
 use crate::error::{CdpError, Result};
 use crate::handler::browser::BrowserContext;
 use crate::handler::frame::FrameNavigationRequest;
-use crate::handler::frame::{NavigationError, NavigationId, NavigationOk};
+use crate::handler::frame::{LifecycleEvent, NavigationError, NavigationId, NavigationOk};
 use crate::handler::job::PeriodicJob;
 use crate::handler::session::Session;
 use crate::handler::target::TargetEvent;
@@ -116,7 +116,12 @@ impl Handler {
             navigations: Default::default(),
             sessions: Default::default(),
             conn,
-            evict_command_timeout: PeriodicJob::new(config.request_timeout),
+            // Check for timed out commands more frequently than the timeout
+            // itself, otherwise a timeout is only detected up to one whole
+            // interval after it occurred.
+            evict_command_timeout: PeriodicJob::new(
+                config.request_timeout.min(Duration::from_secs(1)),
+            ),
             next_navigation_id: 0,
             config,
             event_listeners: Default::default(),
@@ -204,8 +209,16 @@ impl Handler {
                                 // initialized
                                 target.set_initiator(tx);
                             } else {
-                                // TODO can this even happen?
-                                panic!("Created target not present")
+                                // this should never happen, since the `EventTargetCreated`
+                                // always arrives before the response to `Target.createTarget`,
+                                // but a panic here would kill the whole handler loop
+                                tracing::error!(
+                                    target_id = ?resp.target_id,
+                                    "Created target not present"
+                                );
+                                let _ = tx
+                                    .send(Err(CdpError::msg("Created target not present")))
+                                    .ok();
                             }
                         }
                         Err(err) => {
@@ -405,11 +418,13 @@ impl Handler {
             }
         }
         let CdpEventMessage { params, method, .. } = event;
-        match params.clone() {
-            CdpEvent::TargetTargetCreated(ev) => self.on_target_created(*ev),
-            CdpEvent::TargetAttachedToTarget(ev) => self.on_attached_to_target(ev),
-            CdpEvent::TargetTargetDestroyed(ev) => self.on_target_destroyed(ev),
-            CdpEvent::TargetDetachedFromTarget(ev) => self.on_detached_from_target(ev),
+        // only the target related events are consumed here, so we only clone
+        // those instead of cloning every single event that arrives
+        match &params {
+            CdpEvent::TargetTargetCreated(ev) => self.on_target_created(ev.as_ref().clone()),
+            CdpEvent::TargetAttachedToTarget(ev) => self.on_attached_to_target(ev.clone()),
+            CdpEvent::TargetTargetDestroyed(ev) => self.on_target_destroyed(ev.clone()),
+            CdpEvent::TargetDetachedFromTarget(ev) => self.on_detached_from_target(ev.clone()),
             _ => {}
         }
         chromiumoxide_cdp::consume_event!(match params {
@@ -437,6 +452,7 @@ impl Handler {
                 viewport: self.config.viewport.clone(),
                 request_intercept: self.config.request_intercept,
                 cache_enabled: self.config.cache_enabled,
+                navigation_lifecycle: self.config.navigation_lifecycle,
             },
             browser_ctx,
         );
@@ -602,13 +618,15 @@ impl Stream for Handler {
 
                     // poll the target's event listeners
                     target.event_listeners_mut().poll(cx);
-                    // poll the handler's event listeners
-                    pin.event_listeners_mut().poll(cx);
 
                     pin.targets.insert(id, target);
                     pin.target_ids.push(target_id);
                 }
             }
+
+            // poll the handler's event listeners once per iteration, not once
+            // per target
+            pin.event_listeners_mut().poll(cx);
 
             let mut done = true;
 
@@ -669,6 +687,9 @@ pub struct HandlerConfig {
     pub request_intercept: bool,
     /// Whether to enable cache
     pub cache_enabled: bool,
+    /// The lifecycle event navigations wait for until they are considered
+    /// finished, defaults to `load`
+    pub navigation_lifecycle: LifecycleEvent,
 }
 
 impl Default for HandlerConfig {
@@ -681,6 +702,7 @@ impl Default for HandlerConfig {
             request_timeout: Duration::from_millis(REQUEST_TIMEOUT),
             request_intercept: false,
             cache_enabled: true,
+            navigation_lifecycle: LifecycleEvent::default(),
         }
     }
 }

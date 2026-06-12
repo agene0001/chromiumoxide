@@ -9,6 +9,7 @@ use super::argument::{Arg, ArgConst, ArgsBuilder};
 use crate::async_process::{self, Child, Stdio};
 use crate::detection::{self, DetectionOptions};
 use crate::handler::REQUEST_TIMEOUT;
+use crate::handler::frame::LifecycleEvent;
 use crate::handler::viewport::Viewport;
 
 /// Default `Browser::launch` timeout in MS
@@ -97,6 +98,10 @@ pub struct BrowserConfig {
 
     /// Avoid easy bot detection by setting `navigator.webdriver` to false
     pub(crate) hidden: bool,
+
+    /// The lifecycle event navigations wait for until they are considered
+    /// finished, defaults to `load`
+    pub navigation_lifecycle: LifecycleEvent,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +127,7 @@ pub struct BrowserConfigBuilder {
     request_intercept: bool,
     cache_enabled: bool,
     hidden: bool,
+    navigation_lifecycle: LifecycleEvent,
 }
 
 impl BrowserConfig {
@@ -158,6 +164,7 @@ impl Default for BrowserConfigBuilder {
             request_intercept: false,
             cache_enabled: true,
             hidden: false,
+            navigation_lifecycle: LifecycleEvent::default(),
         }
     }
 }
@@ -217,6 +224,17 @@ impl BrowserConfigBuilder {
 
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// The lifecycle event navigations (`Page::goto`) wait for until they are
+    /// considered finished, defaults to [`LifecycleEvent::Load`].
+    ///
+    /// For scraping, [`LifecycleEvent::DomcontentLoaded`] can speed up
+    /// navigation considerably, since it does not wait for subresources
+    /// (images, stylesheets, iframes) to finish loading.
+    pub fn navigation_lifecycle(mut self, lifecycle: LifecycleEvent) -> Self {
+        self.navigation_lifecycle = lifecycle;
         self
     }
 
@@ -362,6 +380,7 @@ impl BrowserConfigBuilder {
             request_intercept: self.request_intercept,
             cache_enabled: self.cache_enabled,
             hidden: self.hidden,
+            navigation_lifecycle: self.navigation_lifecycle,
         })
     }
 }

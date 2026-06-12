@@ -193,16 +193,21 @@ impl<T: IntoEventKind + Unpin> Stream for EventStream<T> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let pin = self.get_mut();
-        match Stream::poll_next(Pin::new(&mut pin.events), cx) {
-            Poll::Ready(Some(event)) => {
-                if let Ok(e) = event.into_any_arc().downcast() {
-                    Poll::Ready(Some(e))
-                } else {
-                    Poll::Pending
+        loop {
+            return match Stream::poll_next(Pin::new(&mut pin.events), cx) {
+                Poll::Ready(Some(event)) => {
+                    if let Ok(e) = event.into_any_arc().downcast() {
+                        Poll::Ready(Some(e))
+                    } else {
+                        // skip events of a different type; returning
+                        // `Poll::Pending` here without registering a waker
+                        // would stall the stream forever
+                        continue;
+                    }
                 }
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            };
         }
     }
 }

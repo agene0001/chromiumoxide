@@ -38,13 +38,11 @@ pub struct Element {
 
 impl Element {
     pub(crate) async fn new(tab: Arc<PageInner>, node_id: NodeId) -> Result<Self> {
+        // only the `backend_node_id` of the node itself is needed here, so
+        // use the default depth of 1 instead of describing a whole subtree,
+        // which is expensive for large container elements
         let backend_node_id = tab
-            .execute(
-                DescribeNodeParams::builder()
-                    .node_id(node_id)
-                    .depth(100)
-                    .build(),
-            )
+            .execute(DescribeNodeParams::builder().node_id(node_id).build())
             .await?
             .node
             .backend_node_id;
@@ -340,7 +338,18 @@ impl Element {
     /// Attributes of the `Element` node in the form of flat array `[name1,
     /// value1, name2, value2]
     pub async fn attributes(&self) -> Result<Vec<String>> {
-        let node = self.description().await?;
+        // attributes are a property of the node itself, so don't describe the
+        // whole subtree like `description()` does
+        let node = self
+            .tab
+            .execute(
+                DescribeNodeParams::builder()
+                    .backend_node_id(self.backend_node_id)
+                    .build(),
+            )
+            .await?
+            .result
+            .node;
         Ok(node.attributes.unwrap_or_default())
     }
 
@@ -427,12 +436,11 @@ impl Element {
 
     /// Scrolls the element into and takes a screenshot of it
     pub async fn screenshot(&self, format: CaptureScreenshotFormat) -> Result<Vec<u8>> {
-        let mut bounding_box = self.scroll_into_view().await?.bounding_box().await?;
+        let bounding_box = self.scroll_into_view().await?.bounding_box().await?;
         let viewport = self.tab.layout_metrics().await?.css_layout_viewport;
 
-        bounding_box.x += viewport.page_x as f64;
-        bounding_box.y += viewport.page_y as f64;
-
+        // translate the viewport relative bounding box into absolute page
+        // coordinates by adding the scroll offset exactly once
         let clip = Viewport {
             x: viewport.page_x as f64 + bounding_box.x,
             y: viewport.page_y as f64 + bounding_box.y,

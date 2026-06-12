@@ -27,7 +27,7 @@ use crate::handler::browser::BrowserContext;
 use crate::handler::domworld::DOMWorldKind;
 use crate::handler::emulation::EmulationManager;
 use crate::handler::frame::{
-    FrameEvent, FrameManager, NavigationError, NavigationId, NavigationOk,
+    FrameEvent, FrameManager, LifecycleEvent, NavigationError, NavigationId, NavigationOk,
 };
 use crate::handler::frame::{FrameNavigationRequest, UTILITY_WORLD_NAME};
 use crate::handler::network::{NetworkEvent, NetworkManager};
@@ -105,11 +105,13 @@ impl Target {
         network_manager.set_cache_enabled(config.cache_enabled);
         network_manager.set_request_interception(config.request_intercept);
 
+        let navigation_lifecycle = config.navigation_lifecycle;
+
         Self {
             info,
             r#type: ty,
             config,
-            frame_manager: FrameManager::new(request_timeout),
+            frame_manager: FrameManager::new(request_timeout, navigation_lifecycle),
             network_manager,
             emulation_manager: EmulationManager::new(request_timeout),
             session_id: None,
@@ -162,8 +164,12 @@ impl Target {
     fn create_page(&mut self) {
         if self.page.is_none() {
             if let Some(session) = self.session_id.clone() {
-                let handle =
-                    PageHandle::new(self.target_id().clone(), session, self.opener_id().cloned());
+                let handle = PageHandle::new(
+                    self.target_id().clone(),
+                    session,
+                    self.opener_id().cloned(),
+                    self.config.request_timeout,
+                );
                 self.page = Some(handle);
             }
         }
@@ -253,6 +259,9 @@ impl Target {
             CdpEvent::PageLifecycleEvent(ev) => self.frame_manager.on_page_lifecycle_event(ev),
             CdpEvent::PageFrameStartedLoading(ev) => {
                 self.frame_manager.on_frame_started_loading(ev);
+            }
+            CdpEvent::PageFrameStoppedLoading(ev) => {
+                self.frame_manager.on_frame_stopped_loading(ev);
             }
 
             // `Target` events
@@ -602,16 +611,20 @@ pub struct TargetConfig {
     pub viewport: Option<Viewport>,
     pub request_intercept: bool,
     pub cache_enabled: bool,
+    /// The lifecycle event navigations wait for until they are considered
+    /// finished
+    pub navigation_lifecycle: LifecycleEvent,
 }
 
 impl Default for TargetConfig {
     fn default() -> Self {
         Self {
             ignore_https_errors: true,
-            request_timeout: Duration::from_secs(REQUEST_TIMEOUT),
+            request_timeout: Duration::from_millis(REQUEST_TIMEOUT),
             viewport: Default::default(),
             request_intercept: false,
             cache_enabled: true,
+            navigation_lifecycle: LifecycleEvent::default(),
         }
     }
 }

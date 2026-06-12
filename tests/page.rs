@@ -29,6 +29,22 @@ async fn test_evaluate_on_new_document() {
 }
 
 #[tokio::test]
+async fn test_find_xpath_no_match_returns_error() {
+    test(async |browser| {
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .expect("should create new page");
+
+        // must return an error instead of panicking with an index out of
+        // bounds when nothing matches
+        let res = page.find_xpath("//nonexistentelement").await;
+        assert!(res.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_add_init_script() {
     test(async |browser| {
         let page = browser
