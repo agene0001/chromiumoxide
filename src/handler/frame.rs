@@ -196,10 +196,13 @@ pub struct FrameManager {
     pending_navigations: VecDeque<(FrameNavigationRequest, NavigationWatcher)>,
     /// The currently ongoing navigation
     navigation: Option<(NavigationWatcher, Instant)>,
+    /// The lifecycle event navigations wait for until they are considered
+    /// finished
+    navigation_lifecycle: LifecycleEvent,
 }
 
 impl FrameManager {
-    pub fn new(request_timeout: Duration) -> Self {
+    pub fn new(request_timeout: Duration, navigation_lifecycle: LifecycleEvent) -> Self {
         FrameManager {
             main_frame: None,
             frames: Default::default(),
@@ -208,6 +211,7 @@ impl FrameManager {
             request_timeout,
             pending_navigations: Default::default(),
             navigation: None,
+            navigation_lifecycle,
         }
     }
 
@@ -345,7 +349,12 @@ impl FrameManager {
     /// Navigate a specific frame
     pub fn navigate_frame(&mut self, frame_id: FrameId, mut req: FrameNavigationRequest) {
         let loader_id = self.frames.get(&frame_id).and_then(|f| f.loader_id.clone());
-        let watcher = NavigationWatcher::until_page_load(req.id, frame_id.clone(), loader_id);
+        let watcher = NavigationWatcher::until_lifecycle(
+            req.id,
+            frame_id.clone(),
+            loader_id,
+            self.navigation_lifecycle,
+        );
         // insert the frame_id in the request if not present
         req.set_frame_id(frame_id);
         self.pending_navigations.push_back((req, watcher))
@@ -620,9 +629,20 @@ pub struct NavigationWatcher {
 
 impl NavigationWatcher {
     pub fn until_page_load(id: NavigationId, frame: FrameId, loader_id: Option<LoaderId>) -> Self {
+        Self::until_lifecycle(id, frame, loader_id, LifecycleEvent::Load)
+    }
+
+    /// A watcher that considers the navigation finished once the frame
+    /// received the given lifecycle event
+    pub fn until_lifecycle(
+        id: NavigationId,
+        frame: FrameId,
+        loader_id: Option<LoaderId>,
+        lifecycle: LifecycleEvent,
+    ) -> Self {
         Self {
             id,
-            expected_lifecycle: std::iter::once("load".into()).collect(),
+            expected_lifecycle: std::iter::once(lifecycle.as_str().into()).collect(),
             loader_id,
             frame_id: frame,
             same_document_navigation: false,
@@ -684,13 +704,20 @@ pub enum LifecycleEvent {
     NetworkAlmostIdle,
 }
 
-impl AsRef<str> for LifecycleEvent {
-    fn as_ref(&self) -> &str {
+impl LifecycleEvent {
+    /// The name of the corresponding `Page.lifecycleEvent`
+    pub const fn as_str(self) -> &'static str {
         match self {
             LifecycleEvent::Load => "load",
             LifecycleEvent::DomcontentLoaded => "DOMContentLoaded",
             LifecycleEvent::NetworkIdle => "networkIdle",
             LifecycleEvent::NetworkAlmostIdle => "networkAlmostIdle",
         }
+    }
+}
+
+impl AsRef<str> for LifecycleEvent {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }

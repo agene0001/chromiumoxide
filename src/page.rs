@@ -513,7 +513,13 @@ impl Page {
     /// Execute a xpath selector on the document's node.
     pub async fn find_xpath(&self, selector: impl Into<String>) -> Result<Element> {
         self.get_document().await?;
-        let node_id = self.inner.find_xpaths(selector).await?[0];
+        let node_id = self
+            .inner
+            .find_xpaths(selector)
+            .await?
+            .first()
+            .copied()
+            .ok_or(CdpError::NotFound)?;
         Element::new(Arc::clone(&self.inner), node_id).await
     }
 

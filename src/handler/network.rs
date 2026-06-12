@@ -266,8 +266,9 @@ impl NetworkManager {
         );
 
         self.requests.insert(event.request_id.clone(), request);
-        self.queued_events
-            .push_back(NetworkEvent::Request(event.request_id.clone()));
+        // NOTE: no `NetworkEvent::Request` is queued here; the only consumer
+        // (`Target::poll`) discarded those events, so queueing them was a
+        // per-request allocation for nothing
     }
 
     fn handle_request_redirect(&mut self, request: &mut HttpRequest, response: Response) {

@@ -5,6 +5,7 @@ use futures::{FutureExt, StreamExt};
 
 mod basic;
 mod config;
+mod navigation;
 mod page;
 mod stealth;
 

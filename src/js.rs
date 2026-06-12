@@ -53,7 +53,12 @@ impl From<&str> for Evaluation {
 
 impl From<String> for Evaluation {
     fn from(expression: String) -> Self {
-        expression.as_str().into()
+        // reuse the owned string instead of reallocating it
+        if is_likely_js_function(&expression) {
+            CallFunctionOnParams::from(expression).into()
+        } else {
+            EvaluateParams::from(expression).into()
+        }
     }
 }
 
