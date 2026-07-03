@@ -49,11 +49,16 @@ impl Page {
     /// changes permissions, pluggins rendering contexts and the `window.chrome`
     /// property to make it harder to detect the scraper as a bot
     async fn _enable_stealth_mode(&self) -> Result<()> {
-        self.hide_webdriver().await?;
-        self.hide_permissions().await?;
-        self.hide_plugins().await?;
-        self.hide_webgl_vendor().await?;
-        self.hide_chrome().await?;
+        // the scripts are independent of each other, so register them all
+        // concurrently instead of paying five sequential round-trips
+        futures::future::try_join5(
+            self.hide_webdriver(),
+            self.hide_permissions(),
+            self.hide_plugins(),
+            self.hide_webgl_vendor(),
+            self.hide_chrome(),
+        )
+        .await?;
 
         Ok(())
     }
@@ -349,12 +354,14 @@ impl Page {
     /// navigation (`click`, `press_key`) in order to wait until the new browser
     /// page is loaded
     pub async fn wait_for_navigation_response(&self) -> Result<ArcHttpRequest> {
-        self.inner.wait_for_navigation().await
+        let res = self.inner.wait_for_navigation().await;
+        self.inner.set_cached_document_root(None);
+        res
     }
 
     /// Same as `wait_for_navigation_response` but returns `Self` instead
     pub async fn wait_for_navigation(&self) -> Result<&Self> {
-        self.inner.wait_for_navigation().await?;
+        self.wait_for_navigation_response().await?;
         Ok(self)
     }
 
@@ -363,6 +370,8 @@ impl Page {
     /// This resolves directly after the requested URL is fully loaded.
     pub async fn goto(&self, params: impl Into<NavigateParams>) -> Result<&Self> {
         let res = self.execute(params.into()).await?;
+        // any previously cached document root is invalid after a navigation
+        self.inner.set_cached_document_root(None);
         if let Some(err) = res.result.error_text {
             return Err(CdpError::ChromeMessage(err));
         }
@@ -487,7 +496,26 @@ impl Page {
     /// retrieve the HTML content of the page see `Page::content`.
     pub async fn get_document(&self) -> Result<Node> {
         let resp = self.execute(GetDocumentParams::default()).await?;
+        self.inner
+            .set_cached_document_root(Some(resp.result.root.node_id));
         Ok(resp.result.root)
+    }
+
+    /// Returns the id of the document's root node, served from the cache when
+    /// possible.
+    ///
+    /// The returned flag is `true` if the id came from the cache, in which
+    /// case it may be stale (e.g. after a navigation the page performed on its
+    /// own) and a failed command should be retried once against a `refresh`ed
+    /// root.
+    async fn document_root(&self, refresh: bool) -> Result<(NodeId, bool)> {
+        if !refresh {
+            if let Some(root) = self.inner.cached_document_root() {
+                return Ok((root, true));
+            }
+        }
+        let root = self.get_document().await?.node_id;
+        Ok((root, false))
     }
 
     /// Returns the first element in the document which matches the given CSS
@@ -495,15 +523,29 @@ impl Page {
     ///
     /// Execute a query selector on the document's node.
     pub async fn find_element(&self, selector: impl Into<String>) -> Result<Element> {
-        let root = self.get_document().await?.node_id;
-        let node_id = self.inner.find_element(selector, root).await?;
+        let selector = selector.into();
+        let (root, cached) = self.document_root(false).await?;
+        let node_id = match self.inner.find_element(selector.clone(), root).await {
+            Err(CdpError::Chrome(_)) if cached => {
+                let (root, _) = self.document_root(true).await?;
+                self.inner.find_element(selector, root).await?
+            }
+            res => res?,
+        };
         Element::new(Arc::clone(&self.inner), node_id).await
     }
 
     /// Return all `Element`s in the document that match the given selector
     pub async fn find_elements(&self, selector: impl Into<String>) -> Result<Vec<Element>> {
-        let root = self.get_document().await?.node_id;
-        let node_ids = self.inner.find_elements(selector, root).await?;
+        let selector = selector.into();
+        let (root, cached) = self.document_root(false).await?;
+        let node_ids = match self.inner.find_elements(selector.clone(), root).await {
+            Err(CdpError::Chrome(_)) if cached => {
+                let (root, _) = self.document_root(true).await?;
+                self.inner.find_elements(selector, root).await?
+            }
+            res => res?,
+        };
         Element::from_nodes(&self.inner, &node_ids).await
     }
 
@@ -512,10 +554,8 @@ impl Page {
     ///
     /// Execute a xpath selector on the document's node.
     pub async fn find_xpath(&self, selector: impl Into<String>) -> Result<Element> {
-        self.get_document().await?;
         let node_id = self
-            .inner
-            .find_xpaths(selector)
+            .find_xpath_node_ids(selector)
             .await?
             .first()
             .copied()
@@ -525,9 +565,25 @@ impl Page {
 
     /// Return all `Element`s in the document that match the given xpath selector
     pub async fn find_xpaths(&self, selector: impl Into<String>) -> Result<Vec<Element>> {
-        self.get_document().await?;
-        let node_ids = self.inner.find_xpaths(selector).await?;
+        let node_ids = self.find_xpath_node_ids(selector).await?;
         Element::from_nodes(&self.inner, &node_ids).await
+    }
+
+    /// Runs an xpath search on the document and returns the matching node ids
+    ///
+    /// `DOM.getSearchResults` requires the document to have been requested, so
+    /// this ensures the document root is known (a cached root means it was)
+    /// and retries once with a freshly requested document if the search fails.
+    async fn find_xpath_node_ids(&self, selector: impl Into<String>) -> Result<Vec<NodeId>> {
+        let selector = selector.into();
+        let (_, cached) = self.document_root(false).await?;
+        match self.inner.find_xpaths(selector.clone()).await {
+            Err(CdpError::Chrome(_)) if cached => {
+                self.document_root(true).await?;
+                self.inner.find_xpaths(selector).await
+            }
+            res => res,
+        }
     }
 
     /// Describes node given its id

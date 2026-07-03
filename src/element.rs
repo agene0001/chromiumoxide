@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use chromiumoxide_types::ClickOptions;
-use futures::{Future, FutureExt, Stream, future};
+use futures::{Stream, future};
 
 use chromiumoxide_cdp::cdp::browser_protocol::dom::{
     BackendNodeId, DescribeNodeParams, GetBoxModelParams, GetContentQuadsParams, Node, NodeId,
@@ -41,21 +41,17 @@ impl Element {
         // only the `backend_node_id` of the node itself is needed here, so
         // use the default depth of 1 instead of describing a whole subtree,
         // which is expensive for large container elements
-        let backend_node_id = tab
-            .execute(DescribeNodeParams::builder().node_id(node_id).build())
-            .await?
-            .node
-            .backend_node_id;
+        //
+        // both commands only need the `node_id`, so they can run concurrently
+        let (describe, resolve) = future::try_join(
+            tab.execute(DescribeNodeParams::builder().node_id(node_id).build()),
+            tab.execute(ResolveNodeParams::builder().node_id(node_id).build()),
+        )
+        .await?;
 
-        let resp = tab
-            .execute(
-                ResolveNodeParams::builder()
-                    .backend_node_id(backend_node_id)
-                    .build(),
-            )
-            .await?;
+        let backend_node_id = describe.node.backend_node_id;
 
-        let remote_object_id = resp
+        let remote_object_id = resolve
             .result
             .object
             .object_id
@@ -301,6 +297,31 @@ impl Element {
         Ok(self)
     }
 
+    /// Inserts text as if it was pasted from the clipboard, using a single
+    /// CDP command.
+    ///
+    /// This is much faster than [`Element::type_str`], which dispatches a
+    /// `keydown`/`keyup` pair (two round-trips) per character. The tradeoff:
+    /// no per-key events reach the page, so JavaScript `keydown`/`keypress`
+    /// handlers will not fire. The element must be focused first (e.g. via
+    /// `click`).
+    ///
+    /// # Example insert text into an input element
+    ///
+    /// ```no_run
+    /// # use chromiumoxide::page::Page;
+    /// # use chromiumoxide::error::Result;
+    /// # async fn demo(page: Page) -> Result<()> {
+    ///     let element = page.find_element("input#searchInput").await?;
+    ///     element.click().await?.insert_text("this goes into the input field").await?;
+    ///     # Ok(())
+    /// # }
+    /// ```
+    pub async fn insert_text(&self, text: impl Into<String>) -> Result<&Self> {
+        self.tab.insert_text(text).await?;
+        Ok(self)
+    }
+
     /// Presses the key.
     ///
     /// # Example type text into an input element and hit enter
@@ -371,11 +392,19 @@ impl Element {
     pub async fn iter_attributes(
         &self,
     ) -> Result<impl Stream<Item = (String, Result<Option<String>>)> + '_> {
+        // the flat `[name1, value1, name2, value2]` array already contains
+        // every value, so no further round-trips are needed
         let attributes = self.attributes().await?;
+        let mut iter = attributes.into_iter();
+        let mut pairs = Vec::with_capacity(iter.len() / 2);
+        while let Some(name) = iter.next() {
+            pairs.push((name, iter.next()));
+        }
+        // popped from the back by the stream
+        pairs.reverse();
         Ok(AttributeStream {
-            attributes,
-            fut: None,
-            element: self,
+            attributes: pairs,
+            _marker: std::marker::PhantomData,
         })
     }
 
@@ -436,8 +465,12 @@ impl Element {
 
     /// Scrolls the element into and takes a screenshot of it
     pub async fn screenshot(&self, format: CaptureScreenshotFormat) -> Result<Vec<u8>> {
-        let bounding_box = self.scroll_into_view().await?.bounding_box().await?;
-        let viewport = self.tab.layout_metrics().await?.css_layout_viewport;
+        // the bounding box and the layout metrics both reflect the post-scroll
+        // state and are independent of each other, so fetch them concurrently
+        let this = self.scroll_into_view().await?;
+        let (bounding_box, layout_metrics) =
+            future::try_join(this.bounding_box(), this.tab.layout_metrics()).await?;
+        let viewport = layout_metrics.css_layout_viewport;
 
         // translate the viewport relative bounding box into absolute page
         // coordinates by adding the scroll offset exactly once
@@ -471,42 +504,24 @@ impl Element {
     }
 }
 
-pub type AttributeValueFuture<'a> = Option<(
-    String,
-    Pin<Box<dyn Future<Output = Result<Option<String>>> + 'a>>,
-)>;
-
 /// Stream over all element's attributes
 #[must_use = "streams do nothing unless polled"]
 #[allow(missing_debug_implementations)]
 pub struct AttributeStream<'a> {
-    attributes: Vec<String>,
-    fut: AttributeValueFuture<'a>,
-    element: &'a Element,
+    /// attribute `(name, value)` pairs in reverse document order
+    attributes: Vec<(String, Option<String>)>,
+    _marker: std::marker::PhantomData<&'a Element>,
 }
 
 impl<'a> Stream for AttributeStream<'a> {
     type Item = (String, Result<Option<String>>);
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let pin = self.get_mut();
-
-        if pin.fut.is_none() {
-            if let Some(name) = pin.attributes.pop() {
-                let fut = Box::pin(pin.element.attribute(name.clone()));
-                pin.fut = Some((name, fut));
-            } else {
-                return Poll::Ready(None);
-            }
-        }
-
-        if let Some((name, mut fut)) = pin.fut.take() {
-            if let Poll::Ready(res) = fut.poll_unpin(cx) {
-                return Poll::Ready(Some((name, res)));
-            } else {
-                pin.fut = Some((name, fut));
-            }
-        }
-        Poll::Pending
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(
+            self.get_mut()
+                .attributes
+                .pop()
+                .map(|(name, value)| (name, Ok(value))),
+        )
     }
 }

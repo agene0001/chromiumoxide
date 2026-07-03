@@ -48,11 +48,11 @@ impl EmulationManager {
             vec![
                 (
                     set_device.identifier(),
-                    serde_json::to_value(set_device).unwrap(),
+                    serde_json::value::to_raw_value(&set_device).unwrap(),
                 ),
                 (
                     set_touch.identifier(),
-                    serde_json::to_value(set_touch).unwrap(),
+                    serde_json::value::to_raw_value(&set_touch).unwrap(),
                 ),
             ],
             self.request_timeout,

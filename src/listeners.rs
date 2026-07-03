@@ -16,9 +16,19 @@ use chromiumoxide_types::MethodId;
 pub struct EventListeners {
     /// Tracks the listeners for each event identified by the key
     listeners: HashMap<MethodId, Vec<EventListener>>,
+    /// Whether any listener may still have queued events, so `poll` can skip
+    /// scanning all subscriptions when nothing was enqueued
+    events_queued: bool,
 }
 
 impl EventListeners {
+    /// Whether any listener is registered for the given event method
+    pub fn has_listeners(&self, method: &str) -> bool {
+        self.listeners
+            .get(method)
+            .is_some_and(|subs| !subs.is_empty())
+    }
+
     /// Register a subscription for a method
     pub fn add_listener(&mut self, req: EventListenerRequest) {
         let EventListenerRequest {
@@ -41,6 +51,7 @@ impl EventListeners {
             subscriptions
                 .iter_mut()
                 .for_each(|sub| sub.start_send(Arc::clone(&event)));
+            self.events_queued = true;
         }
     }
 
@@ -71,6 +82,7 @@ impl EventListeners {
                     .iter_mut()
                     .filter(|sub| sub.kind.is_custom())
                     .for_each(|sub| sub.start_send(Arc::clone(&event)));
+                self.events_queued = true;
             }
         }
         Ok(())
@@ -79,6 +91,13 @@ impl EventListeners {
     /// Drains all queued events and does the housekeeping when the receiver
     /// part of a subscription is dropped
     pub fn poll(&mut self, cx: &mut Context<'_>) {
+        // in the steady state nothing was enqueued since the last call, so
+        // skip scanning all subscriptions. Disconnected receivers are cleaned
+        // up lazily on the next dispatched event instead of every poll.
+        if !self.events_queued {
+            return;
+        }
+        let mut events_left = false;
         for subscriptions in self.listeners.values_mut() {
             for n in (0..subscriptions.len()).rev() {
                 let mut sub = subscriptions.swap_remove(n);
@@ -88,10 +107,17 @@ impl EventListeners {
                             subscriptions.push(sub)
                         }
                     }
-                    _ => subscriptions.push(sub),
+                    Poll::Pending => {
+                        // the sink wasn't ready, so this subscription may
+                        // still hold queued events
+                        events_left = true;
+                        subscriptions.push(sub)
+                    }
+                    Poll::Ready(Ok(())) => subscriptions.push(sub),
                 }
             }
         }
+        self.events_queued = events_left;
     }
 }
 

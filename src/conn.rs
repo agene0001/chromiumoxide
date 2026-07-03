@@ -26,9 +26,8 @@ pub struct Connection<T: EventMessage> {
     ws: WebSocketStream<ConnectStream>,
     /// The identifier for a specific command
     next_id: usize,
+    /// Whether messages were fed into the sink that still need to be flushed
     needs_flush: bool,
-    /// The message that is currently being proceessed
-    pending_flush: Option<MethodCall>,
     _marker: PhantomData<T>,
 }
 
@@ -49,7 +48,6 @@ impl<T: EventMessage + Unpin> Connection<T> {
             ws,
             next_id: 0,
             needs_flush: false,
-            pending_flush: None,
             _marker: Default::default(),
         })
     }
@@ -68,7 +66,7 @@ impl<T: EventMessage> Connection<T> {
         &mut self,
         method: MethodId,
         session_id: Option<SessionId>,
-        params: serde_json::Value,
+        params: Box<serde_json::value::RawValue>,
     ) -> serde_json::Result<CallId> {
         let id = self.next_call_id();
         let call = MethodCall {
@@ -81,20 +79,28 @@ impl<T: EventMessage> Connection<T> {
         Ok(id)
     }
 
-    /// flush any processed message and start sending the next over the conn
-    /// sink
+    /// Feed every queued command the sink will accept into the websocket and
+    /// flush them as one batch, instead of paying a full flush per message
     fn start_send_next(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        while !self.pending_commands.is_empty() {
+            match self.ws.poll_ready_unpin(cx) {
+                Poll::Ready(Ok(())) => {
+                    let cmd = self
+                        .pending_commands
+                        .pop_front()
+                        .expect("checked non-empty");
+                    tracing::trace!("Sending {:?}", cmd);
+                    let msg = serde_json::to_string(&cmd)?;
+                    self.ws.start_send_unpin(msg.into())?;
+                    self.needs_flush = true;
+                }
+                Poll::Ready(Err(err)) => return Err(err.into()),
+                Poll::Pending => break,
+            }
+        }
         if self.needs_flush {
             if let Poll::Ready(Ok(())) = self.ws.poll_flush_unpin(cx) {
                 self.needs_flush = false;
-            }
-        }
-        if self.pending_flush.is_none() && !self.needs_flush {
-            if let Some(cmd) = self.pending_commands.pop_front() {
-                tracing::trace!("Sending {:?}", cmd);
-                let msg = serde_json::to_string(&cmd)?;
-                self.ws.start_send_unpin(msg.into())?;
-                self.pending_flush = Some(cmd);
             }
         }
         Ok(())
@@ -107,24 +113,9 @@ impl<T: EventMessage + Unpin> Stream for Connection<T> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let pin = self.get_mut();
 
-        loop {
-            // queue in the next message if not currently flushing
-            if let Err(err) = pin.start_send_next(cx) {
-                return Poll::Ready(Some(Err(err)));
-            }
-
-            // send the message
-            if let Some(call) = pin.pending_flush.take() {
-                if pin.ws.poll_ready_unpin(cx).is_ready() {
-                    pin.needs_flush = true;
-                    // try another flush
-                    continue;
-                } else {
-                    pin.pending_flush = Some(call);
-                }
-            }
-
-            break;
+        // send and flush all queued commands the sink accepts
+        if let Err(err) = pin.start_send_next(cx) {
+            return Poll::Ready(Some(Err(err)));
         }
 
         // read from the ws

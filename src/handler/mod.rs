@@ -83,6 +83,9 @@ pub struct Handler {
     event_listeners: EventListeners,
     /// Keeps track is the browser is closing
     closing: bool,
+    /// Reusable buffer for the events produced when polling a target, so
+    /// targets can stay in the `targets` map while their events are dispatched
+    polled_target_events: Vec<TargetEvent>,
 }
 
 impl Handler {
@@ -97,7 +100,7 @@ impl Handler {
         let _ = conn.submit_command(
             discover.identifier(),
             None,
-            serde_json::to_value(discover).unwrap(),
+            serde_json::value::to_raw_value(&discover).unwrap(),
         );
 
         let browser_contexts = config
@@ -126,6 +129,7 @@ impl Handler {
             config,
             event_listeners: Default::default(),
             closing: false,
+            polled_target_events: Default::default(),
         }
     }
 
@@ -239,7 +243,7 @@ impl Handler {
                                 let _ = self.conn.submit_command(
                                     attach.identifier(),
                                     None,
-                                    serde_json::to_value(attach).unwrap(),
+                                    serde_json::value::to_raw_value(&attach).unwrap(),
                                 );
                             }
 
@@ -308,7 +312,11 @@ impl Handler {
         let method = msg.identifier();
         let call_id = self
             .conn
-            .submit_command(method.clone(), None, serde_json::to_value(msg).unwrap())
+            .submit_command(
+                method.clone(),
+                None,
+                serde_json::value::to_raw_value(&msg).unwrap(),
+            )
             .unwrap();
 
         self.pending_commands
@@ -340,7 +348,7 @@ impl Handler {
             .submit_command(
                 method.clone(),
                 None,
-                serde_json::to_value(close_msg).unwrap(),
+                serde_json::value::to_raw_value(&close_msg).unwrap(),
             )
             .unwrap();
 
@@ -349,16 +357,17 @@ impl Handler {
     }
 
     /// Process a message received by the target's page via channel
-    fn on_target_message(&mut self, target: &mut Target, msg: CommandMessage, now: Instant) {
-        // if let some
+    fn on_target_message(&mut self, target_id: &TargetId, msg: CommandMessage, now: Instant) {
         if msg.is_navigation() {
             let (req, tx) = msg.split();
             let id = self.next_navigation_id();
-            target.goto(FrameNavigationRequest::new(id, req));
-            self.navigations.insert(
-                id,
-                NavigationRequest::Navigate(NavigationInProgress::new(tx)),
-            );
+            if let Some(target) = self.targets.get_mut(target_id) {
+                target.goto(FrameNavigationRequest::new(id, req));
+                self.navigations.insert(
+                    id,
+                    NavigationRequest::Navigate(NavigationInProgress::new(tx)),
+                );
+            }
         } else {
             let _ = self.submit_external_command(msg, now);
         }
@@ -385,7 +394,7 @@ impl Handler {
         match url::Url::parse(&params.url) {
             Ok(_) => {
                 let method = params.identifier();
-                match serde_json::to_value(params) {
+                match serde_json::value::to_raw_value(&params) {
                     Ok(params) => match self.conn.submit_command(method.clone(), None, params) {
                         Ok(call_id) => {
                             self.pending_commands.insert(
@@ -496,6 +505,14 @@ impl Handler {
     /// Remove all commands where `now` > `timestamp of command starting point +
     /// request timeout` and notify the senders that their request timed out.
     fn evict_timed_out_commands(&mut self, now: Instant) {
+        // fast path: nothing pending or nothing timed out, so don't allocate
+        if !self
+            .pending_commands
+            .values()
+            .any(|(_, _, timestamp)| now > (*timestamp + self.config.request_timeout))
+        {
+            return;
+        }
         let timed_out = self
             .pending_commands
             .iter()
@@ -592,20 +609,38 @@ impl Stream for Handler {
                 }
             }
 
-            for n in (0..pin.target_ids.len()).rev() {
-                let target_id = pin.target_ids.swap_remove(n);
-                if let Some((id, mut target)) = pin.targets.remove_entry(&target_id) {
+            // poll every target in place instead of moving it out of and back
+            // into the `targets` map: the produced events are buffered so the
+            // borrow of the target ends before they are dispatched. Dispatching
+            // can queue new work on the target (e.g. a navigation), so each
+            // target is re-polled until it yields no more events.
+            let mut n = 0;
+            'targets: while n < pin.target_ids.len() {
+                let mut events = std::mem::take(&mut pin.polled_target_events);
+                loop {
+                    let Some(target) = pin.targets.get_mut(&pin.target_ids[n]) else {
+                        // the target was destroyed, drop its id
+                        pin.target_ids.swap_remove(n);
+                        pin.polled_target_events = events;
+                        continue 'targets;
+                    };
                     while let Some(event) = target.poll(cx, now) {
+                        events.push(event);
+                    }
+                    // poll the target's event listeners
+                    target.event_listeners_mut().poll(cx);
+
+                    if events.is_empty() {
+                        break;
+                    }
+                    let target_id = pin.target_ids[n].clone();
+                    for event in events.drain(..) {
                         match event {
                             TargetEvent::Request(req) => {
-                                let _ = pin.submit_internal_command(
-                                    target.target_id().clone(),
-                                    req,
-                                    now,
-                                );
+                                let _ = pin.submit_internal_command(target_id.clone(), req, now);
                             }
                             TargetEvent::Command(msg) => {
-                                pin.on_target_message(&mut target, msg, now);
+                                pin.on_target_message(&target_id, msg, now);
                             }
                             TargetEvent::NavigationRequest(id, req) => {
                                 pin.submit_navigation(id, req, now);
@@ -615,13 +650,9 @@ impl Stream for Handler {
                             }
                         }
                     }
-
-                    // poll the target's event listeners
-                    target.event_listeners_mut().poll(cx);
-
-                    pin.targets.insert(id, target);
-                    pin.target_ids.push(target_id);
                 }
+                pin.polled_target_events = events;
+                n += 1;
             }
 
             // poll the handler's event listeners once per iteration, not once
