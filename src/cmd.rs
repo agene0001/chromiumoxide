@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use futures::channel::oneshot::Sender as OneshotSender;
 use futures::task::Poll;
 use serde::Serialize;
+use serde_json::value::RawValue;
 
 use chromiumoxide_cdp::cdp::browser_protocol::page::NavigateParams;
 use chromiumoxide_cdp::cdp::browser_protocol::target::SessionId;
@@ -19,7 +20,7 @@ pub(crate) fn to_command_response<T: Command>(
     method: MethodId,
 ) -> Result<CommandResponse<T::Response>> {
     if let Some(res) = resp.result {
-        let result = serde_json::from_value(res)?;
+        let result = T::response_from_raw(&res)?;
         Ok(CommandResponse {
             id: resp.id,
             result,
@@ -39,7 +40,7 @@ pub struct CommandMessage<T = Result<Response>> {
     pub method: MethodId,
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
-    pub params: serde_json::Value,
+    pub params: Box<RawValue>,
     #[serde(skip_serializing)]
     pub sender: OneshotSender<T>,
 }
@@ -49,7 +50,7 @@ impl<T> CommandMessage<T> {
         Ok(Self {
             method: cmd.identifier(),
             session_id: None,
-            params: serde_json::to_value(cmd)?,
+            params: serde_json::value::to_raw_value(&cmd)?,
             sender,
         })
     }
@@ -67,7 +68,7 @@ impl<T> CommandMessage<T> {
         Ok(Self {
             method: cmd.identifier(),
             session_id,
-            params: serde_json::to_value(cmd)?,
+            params: serde_json::value::to_raw_value(&cmd)?,
             sender,
         })
     }
@@ -93,14 +94,14 @@ impl Method for CommandMessage {
 #[derive(Debug)]
 pub struct CommandChain {
     /// The commands to process: (method identifier, params)
-    cmds: VecDeque<(MethodId, serde_json::Value)>,
+    cmds: VecDeque<(MethodId, Box<RawValue>)>,
     /// The last issued command we currently waiting for its completion
     waiting: Option<(MethodId, Instant)>,
     /// The window a response after issuing a request must arrive
     timeout: Duration,
 }
 
-pub type NextCommand = Poll<Option<Result<(MethodId, serde_json::Value), DeadlineExceeded>>>;
+pub type NextCommand = Poll<Option<Result<(MethodId, Box<RawValue>), DeadlineExceeded>>>;
 
 impl CommandChain {
     /// Creates a new `CommandChain` from an `Iterator`.
@@ -108,7 +109,7 @@ impl CommandChain {
     /// The order of the commands corresponds to the iterator's
     pub fn new<I>(cmds: I, timeout: Duration) -> Self
     where
-        I: IntoIterator<Item = (MethodId, serde_json::Value)>,
+        I: IntoIterator<Item = (MethodId, Box<RawValue>)>,
     {
         Self {
             cmds: VecDeque::from_iter(cmds),
@@ -118,7 +119,7 @@ impl CommandChain {
     }
 
     /// queue in another request
-    pub fn push_back(&mut self, method: MethodId, params: serde_json::Value) {
+    pub fn push_back(&mut self, method: MethodId, params: Box<RawValue>) {
         self.cmds.push_back((method, params))
     }
 

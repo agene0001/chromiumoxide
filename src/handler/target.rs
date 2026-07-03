@@ -9,6 +9,7 @@ use futures::stream::Stream;
 use futures::task::{Context, Poll};
 
 use chromiumoxide_cdp::cdp::CdpEventMessage;
+use chromiumoxide_cdp::cdp::browser_protocol::network::EventResponseReceived;
 use chromiumoxide_cdp::cdp::browser_protocol::page::{FrameId, GetFrameTreeParams};
 use chromiumoxide_cdp::cdp::browser_protocol::{
     browser::BrowserContextId,
@@ -220,7 +221,7 @@ impl Target {
             GetFrameTreeParams::IDENTIFIER => {
                 if let Some(resp) = resp
                     .result
-                    .and_then(|val| GetFrameTreeParams::response_from_value(val).ok())
+                    .and_then(|val| GetFrameTreeParams::response_from_raw(&val).ok())
                 {
                     self.frame_manager.on_frame_tree(resp.frame_tree);
                 }
@@ -233,6 +234,20 @@ impl Target {
 
     pub fn on_event(&mut self, event: CdpEventMessage) {
         let CdpEventMessage { params, method, .. } = event;
+        // fast path: `Network.responseReceived` carries a large payload that
+        // only the `NetworkManager` consumes; when no event listener is
+        // subscribed move it in by value instead of cloning the response
+        let params = match params {
+            CdpEvent::NetworkResponseReceived(ev)
+                if !self
+                    .event_listeners
+                    .has_listeners(EventResponseReceived::IDENTIFIER) =>
+            {
+                self.network_manager.on_response_received_owned(*ev);
+                return;
+            }
+            params => params,
+        };
         match &params {
             // `FrameManager` events
             CdpEvent::PageFrameAttached(ev) => self
@@ -272,7 +287,7 @@ impl Target {
                     self.queued_events.push_back(TargetEvent::Request(Request {
                         method: runtime_cmd.identifier(),
                         session_id: Some(ev.session_id.clone().into()),
-                        params: serde_json::to_value(runtime_cmd).unwrap(),
+                        params: serde_json::value::to_raw_value(&runtime_cmd).unwrap(),
                     }));
                 }
 
@@ -284,7 +299,7 @@ impl Target {
                     self.queued_events.push_back(TargetEvent::Request(Request {
                         method: detach_command.identifier(),
                         session_id: self.session_id.clone().map(Into::into),
-                        params: serde_json::to_value(detach_command).unwrap(),
+                        params: serde_json::value::to_raw_value(&detach_command).unwrap(),
                     }));
                 }
             }
@@ -323,7 +338,7 @@ impl Target {
         TargetEvent::Request(Request {
             method: close_target.identifier(),
             session_id: self.session_id.clone().map(Into::into),
-            params: serde_json::to_value(close_target).unwrap(),
+            params: serde_json::value::to_raw_value(&close_target).unwrap(),
         })
     }
 
@@ -346,7 +361,7 @@ impl Target {
 
                 return Some(TargetEvent::Request(Request::new(
                     params.identifier(),
-                    serde_json::to_value(params).unwrap(),
+                    serde_json::value::to_raw_value(&params).unwrap(),
                 )));
             }
             TargetInit::InitializingFrame(cmds) => {
@@ -588,14 +603,17 @@ impl Target {
         let enable_log = cdplog::EnableParams::default();
         CommandChain::new(
             vec![
-                (attach.identifier(), serde_json::to_value(attach).unwrap()),
+                (
+                    attach.identifier(),
+                    serde_json::value::to_raw_value(&attach).unwrap(),
+                ),
                 (
                     enable_performance.identifier(),
-                    serde_json::to_value(enable_performance).unwrap(),
+                    serde_json::value::to_raw_value(&enable_performance).unwrap(),
                 ),
                 (
                     enable_log.identifier(),
-                    serde_json::to_value(enable_log).unwrap(),
+                    serde_json::value::to_raw_value(&enable_log).unwrap(),
                 ),
             ],
             timeout,

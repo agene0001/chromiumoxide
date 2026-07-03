@@ -8,6 +8,7 @@ use chromiumoxide_cdp::cdp::browser_protocol::network::{
     EventRequestServedFromCache, EventRequestWillBeSent, EventResponseReceived, Headers,
     InterceptionId, RequestId, Response, SetCacheDisabledParams, SetExtraHttpHeadersParams,
 };
+use chromiumoxide_cdp::cdp::browser_protocol::page::FrameId;
 use chromiumoxide_cdp::cdp::browser_protocol::{
     network::EnableParams, security::SetIgnoreCertificateErrorsParams,
 };
@@ -19,13 +20,21 @@ use crate::handler::http::HttpRequest;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+/// The parts of an `EventRequestWillBeSent` needed to register the request
+/// once the matching `Fetch.requestPaused` event arrives, so the whole event
+/// (including the heavyweight request payload) doesn't have to be cloned
+#[derive(Debug)]
+struct RequestWillBeSentParts {
+    frame_id: Option<FrameId>,
+    redirect_response: Option<Response>,
+}
+
 #[derive(Debug)]
 pub struct NetworkManager {
     queued_events: VecDeque<NetworkEvent>,
     ignore_httpserrors: bool,
     requests: HashMap<RequestId, HttpRequest>,
-    // TODO put event in an Arc?
-    requests_will_be_sent: HashMap<RequestId, EventRequestWillBeSent>,
+    requests_will_be_sent: HashMap<RequestId, RequestWillBeSentParts>,
     extra_headers: HashMap<String, String>,
     request_id_to_interception_id: HashMap<RequestId, InterceptionId>,
     user_cache_disabled: bool,
@@ -61,18 +70,27 @@ impl NetworkManager {
         let cmds = if self.ignore_httpserrors {
             let ignore = SetIgnoreCertificateErrorsParams::new(true);
             vec![
-                (enable.identifier(), serde_json::to_value(enable).unwrap()),
-                (ignore.identifier(), serde_json::to_value(ignore).unwrap()),
+                (
+                    enable.identifier(),
+                    serde_json::value::to_raw_value(&enable).unwrap(),
+                ),
+                (
+                    ignore.identifier(),
+                    serde_json::value::to_raw_value(&ignore).unwrap(),
+                ),
             ]
         } else {
-            vec![(enable.identifier(), serde_json::to_value(enable).unwrap())]
+            vec![(
+                enable.identifier(),
+                serde_json::value::to_raw_value(&enable).unwrap(),
+            )]
         };
         CommandChain::new(cmds, self.request_timeout)
     }
 
     fn push_cdp_request<T: Command>(&mut self, cmd: T) {
         let method = cmd.identifier();
-        let params = serde_json::to_value(cmd).expect("Command should not panic");
+        let params = serde_json::value::to_raw_value(&cmd).expect("Command should not panic");
         self.queued_events
             .push_back(NetworkEvent::SendCdpRequest((method, params)));
     }
@@ -137,10 +155,15 @@ impl NetworkManager {
             self.push_cdp_request(ContinueRequestParams::new(event.request_id.clone()))
         }
         if let Some(network_id) = event.network_id.as_ref() {
-            if let Some(request_will_be_sent) =
-                self.requests_will_be_sent.remove(network_id.as_ref())
+            if let Some((request_id, parts)) =
+                self.requests_will_be_sent.remove_entry(network_id.as_ref())
             {
-                self.on_request(&request_will_be_sent, Some(event.request_id.clone().into()));
+                self.on_request_parts(
+                    request_id,
+                    parts.frame_id,
+                    parts.redirect_response,
+                    Some(event.request_id.clone().into()),
+                );
             } else {
                 self.request_id_to_interception_id
                     .insert(network_id.clone(), event.request_id.clone().into());
@@ -198,9 +221,15 @@ impl NetworkManager {
             {
                 self.on_request(event, Some(interception_id));
             } else {
-                // TODO remove the clone for event
-                self.requests_will_be_sent
-                    .insert(event.request_id.clone(), event.clone());
+                // store only the fields needed to register the request later
+                // instead of cloning the whole event
+                self.requests_will_be_sent.insert(
+                    event.request_id.clone(),
+                    RequestWillBeSentParts {
+                        frame_id: event.frame_id.clone(),
+                        redirect_response: event.redirect_response.clone(),
+                    },
+                );
             }
         } else {
             self.on_request(event, None);
@@ -216,6 +245,16 @@ impl NetworkManager {
     pub fn on_response_received(&mut self, event: &EventResponseReceived) {
         if let Some(mut request) = self.requests.remove(event.request_id.as_ref()) {
             request.set_response(event.response.clone());
+            self.queued_events
+                .push_back(NetworkEvent::RequestFinished(request))
+        }
+    }
+
+    /// Same as [`Self::on_response_received`], but takes the event by value
+    /// so the full `Response` payload doesn't have to be cloned
+    pub fn on_response_received_owned(&mut self, event: EventResponseReceived) {
+        if let Some(mut request) = self.requests.remove(event.request_id.as_ref()) {
+            request.set_response(event.response);
             self.queued_events
                 .push_back(NetworkEvent::RequestFinished(request))
         }
@@ -249,23 +288,38 @@ impl NetworkManager {
         event: &EventRequestWillBeSent,
         interception_id: Option<InterceptionId>,
     ) {
+        self.on_request_parts(
+            event.request_id.clone(),
+            event.frame_id.clone(),
+            event.redirect_response.clone(),
+            interception_id,
+        )
+    }
+
+    fn on_request_parts(
+        &mut self,
+        request_id: RequestId,
+        frame_id: Option<FrameId>,
+        redirect_response: Option<Response>,
+        interception_id: Option<InterceptionId>,
+    ) {
         let mut redirect_chain = Vec::new();
-        if let Some(redirect_resp) = event.redirect_response.as_ref() {
-            if let Some(mut request) = self.requests.remove(event.request_id.as_ref()) {
-                self.handle_request_redirect(&mut request, redirect_resp.clone());
+        if let Some(redirect_resp) = redirect_response {
+            if let Some(mut request) = self.requests.remove(request_id.as_ref()) {
+                self.handle_request_redirect(&mut request, redirect_resp);
                 redirect_chain = std::mem::take(&mut request.redirect_chain);
                 redirect_chain.push(request);
             }
         }
         let request = HttpRequest::new(
-            event.request_id.clone(),
-            event.frame_id.clone(),
+            request_id.clone(),
+            frame_id,
             interception_id,
             self.user_request_interception_enabled,
             redirect_chain,
         );
 
-        self.requests.insert(event.request_id.clone(), request);
+        self.requests.insert(request_id, request);
         // NOTE: no `NetworkEvent::Request` is queued here; the only consumer
         // (`Target::poll`) discarded those events, so queueing them was a
         // per-request allocation for nothing
@@ -282,7 +336,7 @@ impl NetworkManager {
 
 #[derive(Debug)]
 pub enum NetworkEvent {
-    SendCdpRequest((MethodId, serde_json::Value)),
+    SendCdpRequest((MethodId, Box<serde_json::value::RawValue>)),
     Request(RequestId),
     Response(RequestId),
     RequestFailed(HttpRequest),

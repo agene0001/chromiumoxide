@@ -223,18 +223,21 @@ impl FrameManager {
         let enable_runtime = runtime::EnableParams::default();
         CommandChain::new(
             vec![
-                (enable.identifier(), serde_json::to_value(enable).unwrap()),
+                (
+                    enable.identifier(),
+                    serde_json::value::to_raw_value(&enable).unwrap(),
+                ),
                 (
                     get_tree.identifier(),
-                    serde_json::to_value(get_tree).unwrap(),
+                    serde_json::value::to_raw_value(&get_tree).unwrap(),
                 ),
                 (
                     set_lifecycle.identifier(),
-                    serde_json::to_value(set_lifecycle).unwrap(),
+                    serde_json::value::to_raw_value(&set_lifecycle).unwrap(),
                 ),
                 (
                     enable_runtime.identifier(),
-                    serde_json::to_value(enable_runtime).unwrap(),
+                    serde_json::value::to_raw_value(&enable_runtime).unwrap(),
                 ),
             ],
             timeout,
@@ -552,7 +555,10 @@ impl FrameManager {
 
         let mut cmds = Vec::with_capacity(self.frames.len() + 1);
 
-        cmds.push((cmd.identifier(), serde_json::to_value(cmd).unwrap()));
+        cmds.push((
+            cmd.identifier(),
+            serde_json::value::to_raw_value(&cmd).unwrap(),
+        ));
 
         cmds.extend(self.frames.keys().map(|id| {
             let cmd = CreateIsolatedWorldParams::builder()
@@ -561,7 +567,10 @@ impl FrameManager {
                 .world_name(world_name)
                 .build()
                 .unwrap();
-            (cmd.identifier(), serde_json::to_value(cmd).unwrap())
+            (
+                cmd.identifier(),
+                serde_json::value::to_raw_value(&cmd).unwrap(),
+            )
         }));
         Some(CommandChain::new(cmds, self.request_timeout))
     }
@@ -687,9 +696,18 @@ impl FrameNavigationRequest {
 
     /// This will set the id of the frame into the `params` `frameId` field.
     pub fn set_frame_id(&mut self, frame_id: FrameId) {
-        if let Some(params) = self.req.params.as_object_mut() {
-            if let Entry::Vacant(entry) = params.entry("frameId") {
+        // the params are kept in their serialized form; navigations are
+        // infrequent, so the round-trip through a `Value` here is fine
+        let Ok(mut params) = serde_json::from_str::<serde_json::Value>(self.req.params.get())
+        else {
+            return;
+        };
+        if let Some(obj) = params.as_object_mut() {
+            if let Entry::Vacant(entry) = obj.entry("frameId") {
                 entry.insert(serde_json::Value::String(frame_id.into()));
+                if let Ok(raw) = serde_json::value::to_raw_value(&params) {
+                    self.req.params = raw;
+                }
             }
         }
     }

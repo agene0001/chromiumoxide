@@ -5,11 +5,12 @@ use std::ops::Deref;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 pub type MethodId = Cow<'static, str>;
 
 /// A Request sent by the client, identified by the `id`
-#[derive(Serialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Debug)]
 pub struct MethodCall {
     /// Identifier for this method call
     ///
@@ -20,8 +21,12 @@ pub struct MethodCall {
     /// The CDP session id of any
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// The payload of the request
-    pub params: serde_json::Value,
+    /// The already serialized payload of the request
+    ///
+    /// Storing the params as [`RawValue`] means serializing the whole call to
+    /// the wire format is a plain copy of this buffer instead of the walk of
+    /// an intermediate `serde_json::Value` tree
+    pub params: Box<RawValue>,
 }
 
 /// Identifier for a request send to the chromium server
@@ -51,6 +56,12 @@ pub trait Command: serde::ser::Serialize + Method {
     /// deserialize the response from json
     fn response_from_value(response: serde_json::Value) -> serde_json::Result<Self::Response> {
         serde_json::from_value(response)
+    }
+
+    /// deserialize the response directly from the raw json payload, without
+    /// an intermediate `serde_json::Value`
+    fn response_from_raw(response: &RawValue) -> serde_json::Result<Self::Response> {
+        serde_json::from_str(response.get())
     }
 }
 
@@ -152,7 +163,7 @@ pub trait MethodType {
 }
 
 /// A Wrapper for json serialized requests
-#[derive(Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct Request {
     /// The identifier for the type of this request.
     pub method: MethodId,
@@ -160,11 +171,11 @@ pub struct Request {
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// The serialized `Command` payload
-    pub params: serde_json::Value,
+    pub params: Box<RawValue>,
 }
 
 impl Request {
-    pub fn new(method: MethodId, params: serde_json::Value) -> Self {
+    pub fn new(method: MethodId, params: Box<RawValue>) -> Self {
         Self {
             method,
             params,
@@ -174,7 +185,7 @@ impl Request {
 
     pub fn with_session(
         method: MethodId,
-        params: serde_json::Value,
+        params: Box<RawValue>,
         session_id: impl Into<String>,
     ) -> Self {
         Self {
@@ -186,12 +197,13 @@ impl Request {
 }
 
 /// A response to a [`MethodCall`] from the chromium instance
-#[derive(Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, Clone)]
 pub struct Response {
     /// Numeric identifier for the exact request
     pub id: CallId,
-    /// The response payload
-    pub result: Option<serde_json::Value>,
+    /// The raw json payload of the response, deserialized into the concrete
+    /// response type by the caller that knows the expected shape
+    pub result: Option<Box<RawValue>>,
     /// The Reason why the [`MethodCall`] failed.
     pub error: Option<Error>,
 }
@@ -199,14 +211,192 @@ pub struct Response {
 /// An incoming message read from the web socket can either be a response to a
 /// previously submitted `Request`, identified by an identifier `id`, or an
 /// `Event` emitted by the server.
-#[derive(Deserialize, Debug, Clone)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Message<T = CdpJsonEventMessage> {
     /// A response for a request
     Response(Response),
     /// An emitted event from the server
     Event(T),
+}
+
+// A hand-written `Deserialize` impl instead of `#[serde(untagged)]`: untagged
+// enums buffer the whole message into an intermediate tree and then try each
+// variant against that buffer, which effectively parses every incoming
+// message twice (and events, the common case, additionally pay for a failed
+// `Response` attempt first). This impl streams instead: it dispatches on the
+// first discriminating key - `id` means response, `method` means event -
+// buffering only the (in practice zero) keys seen before the discriminant.
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Message<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        use serde::de::{
+            DeserializeSeed, Error as DeError, IgnoredAny, IntoDeserializer, MapAccess, Visitor,
+        };
+        use std::marker::PhantomData;
+
+        /// The keys a message is discriminated by
+        enum DiscriminantField {
+            /// `id`, only present in responses
+            Id,
+            /// `method`, only present in events
+            Method,
+            /// anything else
+            Other(String),
+        }
+
+        impl<'de> Deserialize<'de> for DiscriminantField {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::de::Deserializer<'de>,
+            {
+                struct FieldVisitor;
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = DiscriminantField;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("a message field identifier")
+                    }
+
+                    fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+                        Ok(match value {
+                            "id" => DiscriminantField::Id,
+                            "method" => DiscriminantField::Method,
+                            other => DiscriminantField::Other(other.to_string()),
+                        })
+                    }
+                }
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        /// Replays the map entries buffered before the discriminant was found
+        /// (usually none), then the `method` key whose value is still in the
+        /// live map, then hands through to the remaining live entries.
+        struct PrefixedMapAccess<A> {
+            prefix: std::vec::IntoIter<(String, serde_json::Value)>,
+            /// the buffered value for a key that was already served
+            current_value: Option<serde_json::Value>,
+            /// serve this key next, with its value read from `inner`
+            live_key: Option<&'static str>,
+            inner: A,
+        }
+
+        impl<'de, A: MapAccess<'de>> MapAccess<'de> for PrefixedMapAccess<A> {
+            type Error = A::Error;
+
+            fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+            where
+                K: DeserializeSeed<'de>,
+            {
+                if let Some((key, value)) = self.prefix.next() {
+                    self.current_value = Some(value);
+                    return seed.deserialize(key.into_deserializer()).map(Some);
+                }
+                if let Some(key) = self.live_key.take() {
+                    return seed.deserialize(key.into_deserializer()).map(Some);
+                }
+                self.inner.next_key_seed(seed)
+            }
+
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+            where
+                V: DeserializeSeed<'de>,
+            {
+                if let Some(value) = self.current_value.take() {
+                    return seed.deserialize(value).map_err(DeError::custom);
+                }
+                self.inner.next_value_seed(seed)
+            }
+        }
+
+        struct MessageVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for MessageVisitor<T> {
+            type Value = Message<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a CDP response or event object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut prefix: Vec<(String, serde_json::Value)> = Vec::new();
+                loop {
+                    match map.next_key::<DiscriminantField>()? {
+                        Some(DiscriminantField::Id) => {
+                            // a response: read the remaining fields in place
+                            let mut id: CallId = map.next_value()?;
+                            let mut result: Option<Box<RawValue>> = None;
+                            let mut error: Option<Error> = None;
+                            for (key, value) in prefix {
+                                match key.as_str() {
+                                    "result" => {
+                                        result = Some(
+                                            serde_json::value::to_raw_value(&value)
+                                                .map_err(DeError::custom)?,
+                                        )
+                                    }
+                                    "error" => {
+                                        error = Some(
+                                            serde_json::from_value(value)
+                                                .map_err(DeError::custom)?,
+                                        )
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            while let Some(key) = map.next_key::<DiscriminantField>()? {
+                                match key {
+                                    DiscriminantField::Id => id = map.next_value()?,
+                                    DiscriminantField::Other(other) => match other.as_str() {
+                                        "result" => result = Some(map.next_value()?),
+                                        "error" => error = Some(map.next_value()?),
+                                        _ => {
+                                            map.next_value::<IgnoredAny>()?;
+                                        }
+                                    },
+                                    DiscriminantField::Method => {
+                                        map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                            }
+                            return Ok(Message::Response(Response { id, result, error }));
+                        }
+                        Some(DiscriminantField::Method) => {
+                            // an event: replay any buffered entries and the
+                            // `method` key into the event's own deserializer
+                            let event = T::deserialize(
+                                serde::de::value::MapAccessDeserializer::new(PrefixedMapAccess {
+                                    prefix: prefix.into_iter(),
+                                    current_value: None,
+                                    live_key: Some("method"),
+                                    inner: map,
+                                }),
+                            )?;
+                            return Ok(Message::Event(event));
+                        }
+                        Some(DiscriminantField::Other(key)) => {
+                            // not discriminating; buffer it until we know
+                            // which variant this message is
+                            prefix.push((key, map.next_value()?));
+                        }
+                        None => {
+                            return Err(DeError::custom(
+                                "message contains neither an `id` nor a `method` field",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(MessageVisitor(PhantomData))
+    }
 }
 
 /// A response can either contain the `Command::Response` type in the `result`

@@ -7,11 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Command params now travel through the pipeline in their serialized form:
+  `chromiumoxide_types::MethodCall::params`, `Request::params` (and the
+  `Request::new`/`Request::with_session` constructors), `cmd::CommandMessage::params`,
+  `cmd::CommandChain`/`NextCommand`, `handler::network::NetworkEvent::SendCdpRequest`
+  and `Connection::submit_command` use `Box<serde_json::value::RawValue>`
+  instead of `serde_json::Value`
+- `chromiumoxide_types::Response::result` is now `Option<Box<RawValue>>`
+  instead of `Option<serde_json::Value>`; use the new
+  `Command::response_from_raw` (or `serde_json::from_str(raw.get())`) to
+  deserialize it
+- `MethodCall`, `Request` and `Response` no longer implement `PartialEq`/`Eq`
+  (`RawValue` has no equality)
+- Removed the `element::AttributeValueFuture` type alias;
+  `element::AttributeStream` no longer borrows the `Element` between polls
+
 ### Added
 
 - Add `BrowserConfigBuilder::navigation_lifecycle` to configure which lifecycle
   event (`load`, `DOMContentLoaded`, `networkIdle`, `networkAlmostIdle`)
   navigations wait for; defaults to `load` (the previous behavior)
+- Add `Command::response_from_raw` (default implementation) to deserialize a
+  response directly from its raw json payload
+- Add `Element::insert_text` (and `PageInner::insert_text`) which inserts a
+  whole string with a single `Input.insertText` command, like a paste. Much
+  faster than `type_str` (which dispatches two key events per character), but
+  per-key JavaScript handlers will not fire
+- Add `EventListeners::has_listeners` to check whether a method has active
+  subscriptions
+- Add `examples/bench-throughput.rs` to measure command-pipeline throughput
 
 ### Changed
 
@@ -25,6 +51,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `NetworkManager` no longer queues `NetworkEvent::Request` events that
   were never consumed
 - `Evaluation::from(String)` reuses the owned string instead of reallocating
+- Incoming websocket messages are parsed in a single pass: `Message<T>` uses a
+  hand-written streaming deserializer instead of `#[serde(untagged)]`, which
+  buffered every message into an intermediate tree and parsed it twice. Large
+  payloads (screenshots, response bodies) also save two full copies of the
+  base64 data
+- Outgoing commands are serialized once, straight to the wire format, instead
+  of first into a `serde_json::Value` tree that was thrown away on flush
+- The handler polls targets in place instead of moving each `Target` out of
+  and back into its map on every poll; an idle handler no longer runs the full
+  eviction and listener-housekeeping scans on its periodic wakeups
+- `Element::new` issues `DOM.describeNode` and `DOM.resolveNode` concurrently,
+  halving the latency of every element resolution (including `find_elements`
+  batches)
+- `Page::find_element`/`find_elements` cache the document root node id
+  (invalidated on navigation, with a refresh-and-retry fallback) instead of
+  calling `DOM.getDocument` on every lookup; `Page::find_xpath`/`find_xpaths`
+  no longer fetch a document they discard and no longer wait for
+  `DOM.discardSearchResults` before returning results
+- `Element::screenshot` fetches the bounding box and layout metrics
+  concurrently; `Page::enable_stealth_mode` registers its five init scripts
+  concurrently instead of sequentially
+- `keys::get_key_definition` uses a cached hash map instead of scanning the
+  244-entry keyboard layout per keystroke
+- The `NetworkManager` no longer clones the entire `EventRequestWillBeSent`
+  (headers, post data) when request interception is enabled; it stores only
+  the fields needed to register the request later
+- `Network.responseReceived` events are moved into the `NetworkManager` by
+  value when no event listener is subscribed, instead of cloning the full
+  `Response` payload for every request
+- The `Connection` feeds every queued command the websocket sink will accept
+  and flushes them as one batch, instead of serializing and flushing one
+  message per poll cycle
 
 ### Fixed
 
@@ -42,6 +100,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   30,000 milliseconds
 - `Element::screenshot` added the scroll offset to the clip region twice,
   capturing the wrong area on scrolled pages
+- `Element::iter_attributes` treated attribute values as attribute names,
+  yielding garbage pairs and issuing a CDP round-trip for every entry; it now
+  yields correct `(name, value)` pairs from the data already fetched, with no
+  extra round-trips
 - `chromiumoxide_fetcher` failed to compile when both the `zip0` and `zip8`
   features were enabled (e.g. with `--all-features`); `zip8` now takes
   precedence

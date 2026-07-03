@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use futures::channel::oneshot::channel as oneshot_channel;
@@ -16,7 +16,7 @@ use chromiumoxide_cdp::cdp::browser_protocol::emulation::{
 };
 use chromiumoxide_cdp::cdp::browser_protocol::input::{
     DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams, DispatchMouseEventType,
-    MouseButton,
+    InsertTextParams, MouseButton,
 };
 use chromiumoxide_cdp::cdp::browser_protocol::page::{
     FrameId, GetLayoutMetricsParams, GetLayoutMetricsReturns, Viewport,
@@ -59,6 +59,7 @@ impl PageHandle {
             opener_id,
             sender: commands,
             request_timeout,
+            document_root: Mutex::new(None),
         };
         Self {
             rx: rx.fuse(),
@@ -79,6 +80,9 @@ pub(crate) struct PageInner {
     sender: Sender<TargetMessage>,
     /// The configured timeout commands and navigations are allowed to take
     request_timeout: std::time::Duration,
+    /// The cached id of the document's root node, so lookups don't need to
+    /// re-request the document on every call. Invalidated on navigation.
+    document_root: Mutex<Option<NodeId>>,
 }
 
 impl PageInner {
@@ -134,6 +138,17 @@ impl PageInner {
         &self.sender
     }
 
+    /// The cached id of the document's root node, if the document was already
+    /// requested
+    pub(crate) fn cached_document_root(&self) -> Option<NodeId> {
+        *self.document_root.lock().unwrap()
+    }
+
+    /// Caches (or with `None` invalidates) the id of the document's root node
+    pub(crate) fn set_cached_document_root(&self, root: Option<NodeId>) {
+        *self.document_root.lock().unwrap() = root;
+    }
+
     /// Returns the first element in the node which matches the given CSS
     /// selector.
     pub async fn find_element(&self, selector: impl Into<String>, node: NodeId) -> Result<NodeId> {
@@ -187,10 +202,19 @@ impl PageInner {
             .await?
             .result;
 
-        self.execute(DiscardSearchResultsParams::new(
-            perform_search_returns.search_id,
-        ))
-        .await?;
+        // discarding the search is pure cleanup on the browser side, so only
+        // queue the command instead of waiting a full round-trip for its
+        // response before returning the results
+        let (tx, _rx) = oneshot_channel();
+        let discard = CommandMessage::with_session(
+            DiscardSearchResultsParams::new(perform_search_returns.search_id),
+            tx,
+            Some(self.session_id.clone()),
+        )?;
+        self.sender
+            .clone()
+            .send(TargetMessage::Command(discard))
+            .await?;
 
         Ok(search_results.node_ids)
     }
@@ -255,6 +279,17 @@ impl PageInner {
         for c in input.as_ref().split("").filter(|s| !s.is_empty()) {
             self.press_key(c).await?;
         }
+        Ok(self)
+    }
+
+    /// Inserts the given text with a single `Input.insertText` command, as if
+    /// it was pasted from the clipboard.
+    ///
+    /// Unlike `type_str` this does not dispatch `keydown`/`keyup` events per
+    /// character (two round-trips each), so it is much faster for long
+    /// strings, but per-key JavaScript handlers will not fire.
+    pub async fn insert_text(&self, text: impl Into<String>) -> Result<&Self> {
+        self.execute(InsertTextParams::new(text.into())).await?;
         Ok(self)
     }
 
